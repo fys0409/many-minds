@@ -12,8 +12,26 @@
         />
       </div>
 
-      <!-- AI 引擎：卡片界面已删除，模型在后台静默运行 -->
+      <!-- 登录视图：Ctrl+Shift+L 临时显示卡片，用于登录/扫码/导入 Cookie -->
       <div
+        v-if="engineView"
+        ref="cardsGridRef"
+        class="cards-grid"
+        data-webview-clip
+        :style="gridStyle"
+      >
+        <AICard
+          v-for="provider in visibleProviders"
+          :key="provider.id"
+          :provider="provider"
+          :config="getCardConfig(provider.id)"
+          class="card-item"
+        />
+      </div>
+
+      <!-- 讨论视图：模型后台静默运行，只显示讨论区 -->
+      <div
+        v-else
         ref="cardsGridRef"
         class="engines-hidden"
         aria-hidden="true"
@@ -26,8 +44,7 @@
         />
       </div>
 
-      <!-- 讨论区：占满整个主区域 -->
-      <DiscussionPanel />
+      <DiscussionPanel v-if="!engineView" />
     </div>
 
     <!-- 总结侧边栏 - 嵌入独立的AI卡片 -->
@@ -67,6 +84,7 @@ const scheduler = useWebViewBoundsScheduler()
 
 const sidebarCollapsed = ref(true)
 const inputCollapsed = ref(false)
+const engineView = ref(false)
 
 // cards-grid 滚动容器引用，用于注册 scroll 监听与 ResizeObserver
 const cardsGridRef = ref<HTMLElement | null>(null)
@@ -206,6 +224,13 @@ const handleResize = () => {
 const handleKeyDown = (event: KeyboardEvent) => {
   // 检查是否按下了Ctrl或Cmd键
   const isModifierKey = event.ctrlKey || event.metaKey
+
+  // Ctrl+Shift+L：在「讨论视图」和「登录卡片视图」之间切换
+  if (isModifierKey && event.shiftKey && (event.key === 'l' || event.key === 'L')) {
+    event.preventDefault()
+    engineView.value = !engineView.value
+    return
+  }
 
   // 检查是否按下了数字键1-9
   if (isModifierKey && event.key >= '1' && event.key <= '9') {
