@@ -11,6 +11,7 @@
           :providers="availableProviders"
           :ai-status-map="aiStatusMap"
           @add-provider="handleAddProvider"
+          @remove-provider="handleRemoveProvider"
           @provider-selection-change="handleProviderSelection"
         />
 
@@ -70,6 +71,19 @@
 
           <div class="input-actions">
             <div class="actions-left">
+              <el-select
+                :model-value="aiSettings.permission"
+                size="small"
+                class="permission-select"
+                title="执行权限"
+                @change="handlePermissionPick"
+              >
+                <el-option label="只读" value="readonly" />
+                <el-option label="询问我" value="protected" />
+                <el-option label="自动审核" value="workspace" />
+                <el-option label="完全访问权限" value="full" />
+              </el-select>
+
               <el-button
                 :icon="Upload"
                 size="small"
@@ -194,10 +208,14 @@ import {
   Position, Refresh, Delete, Document,
   Lightning, DocumentChecked, Upload, Close
 } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { useChatStore } from '../../stores'
 import { messageDispatcher } from '../../services/MessageDispatcher'
 import { roundtableService } from '../../services/RoundtableService'
+import { agentService } from '../../services/AgentService'
+import { aiSettings } from '../../stores/aiSettings'
+import { confirmFullAccess } from '../../utils/permissionGuard'
+import type { AIProvider } from '../../types'
 import type { MessageSendResult, AttachedFileInfo } from '../../services/MessageDispatcher'
 import PromptManager from './PromptManager.vue'
 import AddProviderDialog from './AddProviderDialog.vue'
@@ -255,6 +273,30 @@ const handleAddProvider = (): void => {
 
 const handleProviderAdded = (_providerId: string): void => {
   // 新添加的提供商会自动出现在 availableProviders 中
+}
+
+// 右键删除模型
+const handleRemoveProvider = async(provider: AIProvider): Promise<void> => {
+  const isCustom = !!provider.isCustom
+  const message = isCustom
+    ? `确定要删除模型「${provider.name}」吗？该自定义模型会从列表中移除，相关登录数据保留。`
+    : `确定要删除模型「${provider.name}」吗？删除后它会从列表中隐藏，可在「设置 → 提供商管理」中恢复已删除的内置模型。`
+  try {
+    await ElMessageBox.confirm(message, '删除模型', {
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      type: 'warning',
+      confirmButtonClass: 'el-button--danger'
+    })
+  } catch {
+    return
+  }
+  const success = chatStore.removeProvider(provider.id)
+  if (success) {
+    ElMessage.success(`已删除模型：${provider.name}`)
+  } else {
+    ElMessage.error('删除模型失败')
+  }
 }
 
 // 快捷 Prompt 管理
@@ -421,7 +463,7 @@ const inputPlaceholder = computed(() => {
   if (hasRespondingAI.value) {
     return 'AI正在回答中，请等待回答完成后再发送新消息...'
   }
-  return '输入您的消息，将同时发送给所有已登录的AI...'
+  return '输入消息；需要执行任务时直接说，例如“帮我查一下…并整理成表格”...'
 })
 
 // 输入框交互优化相关方法
@@ -651,6 +693,26 @@ const loadQuickPrompt = (): void => {
 /**
  * 发送消息
  */
+const handlePermissionPick = async(value: 'readonly' | 'protected' | 'workspace' | 'full'): Promise<void> => {
+  if (value === 'full') {
+    const ok = await confirmFullAccess()
+    if (!ok) return
+  }
+  aiSettings.permission = value
+}
+
+const TASK_HINT = /(帮我|请你|帮忙|查一下|查询|搜索|搜一下|整理|汇总|生成|写一份|写个|做一份|做个|下载|保存到|导出|执行|运行|分析一下|对比|比较|列出|找出|总结一下)/
+
+function detectTaskIntent(text: string): boolean {
+  const t = text.trim()
+  if (!t) return false
+  if (/^\/(agent|task)\s+/i.test(t)) return true
+  if (/^\/(chat|talk)\s+/i.test(t)) return false
+  if (TASK_HINT.test(t)) return true
+  if (/(\.md|\.csv|\.json|表格|文件|目录|网页)/i.test(t) && /(生成|写|保存|下载|整理)/.test(t)) return true
+  return false
+}
+
 const handleSend = async(): Promise<void> => {
   appendFileContentToMessage()
 
@@ -674,6 +736,22 @@ const handleSend = async(): Promise<void> => {
     const { loggedInProviders } = chatStore
     const messageContent = currentMessage.value
 
+    // 让 AI 自己判断：任务 vs 对话（/agent、/chat 可强制指定）
+    const rawMessage = messageContent.trim()
+    const forcedChat = /^\/(chat|talk)\s+/i.test(rawMessage)
+    const forcedAgent = /^\/(agent|task)\s+/i.test(rawMessage)
+    const goal = rawMessage.replace(/^\/(agent|task|chat|talk)\s+/i, '').trim()
+    const taskRequested = !forcedChat && (forcedAgent || detectTaskIntent(goal))
+    if (taskRequested) {
+      if (goal) {
+        chatStore.clearCurrentMessage()
+        attachedFiles.value = []
+        if (fileInputRef.value) fileInputRef.value.value = ''
+        void agentService.run(goal, loggedInProviders)
+        return
+      }
+    }
+
     // 记录发送前的最后一条回答，供圆桌判定新回答
     await roundtableService.prepare(loggedInProviders)
 
@@ -688,16 +766,20 @@ const handleSend = async(): Promise<void> => {
       fileInputRef.value.value = ''
     }
 
-    // 使用消息分发器发送消息
-    const results = await messageDispatcher.sendMessage(messageContent, loggedInProviders)
+    // 并发发送消息；不等待所有发送脚本返回就先启动圆桌轮询，
+    // 避免某个站点发送卡住导致所有模型一起干等
+    const sendPromise = messageDispatcher.sendMessage(messageContent, loggedInProviders)
+    void roundtableService.start(loggedInProviders, messageContent)
+
+    const results = await sendPromise
 
     // 处理发送结果
     const successCount = results.filter((result) => result.success).length
     const errorCount = results.length - successCount
 
-    // 消息发出后，启动圆桌讨论（抢答制，谁先说完谁先上屏）
-    if (successCount > 0) {
-      void roundtableService.start(loggedInProviders, messageContent)
+    // 全部发送失败：结束本轮等待
+    if (successCount === 0) {
+      roundtableService.stop()
     }
 
     // 将消息添加到对话历史

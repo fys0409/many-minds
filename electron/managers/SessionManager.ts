@@ -392,7 +392,8 @@ export class SessionManager extends EventEmitter {
    */
   async importCookies(
     providerId: string,
-    cookies: ProviderCookieInput[]
+    cookies: ProviderCookieInput[],
+    providerUrl?: string
   ): Promise<ProviderImportCookiesResponse> {
     try {
       console.log(`[SessionManager] Importing ${cookies.length} cookies for ${providerId}`)
@@ -410,8 +411,10 @@ export class SessionManager extends EventEmitter {
       )
       console.log(`[SessionManager] Cleared ${existingCookies.length} existing cookies for ${providerId}`)
 
-      // 根据 provider 登录 URL 推导默认域名，避免非 Google provider 被错误落到 .google.com
-      const loginUrl = providerCookieLoginUrls[providerId] || 'https://example.com'
+      // 根据 provider 登录 URL（或自定义模型真实网址）推导默认域名，
+      // 避免自定义模型被错误落到 .example.com
+      const customUrl = providerUrl && /^https?:\/\//i.test(providerUrl) ? providerUrl : 'https://example.com'
+      const loginUrl = providerCookieLoginUrls[providerId] || customUrl
       const defaultDomain = new URL(loginUrl).hostname
       const defaultHostOnlyDomain = defaultDomain.replace(/^www\./, '')
 

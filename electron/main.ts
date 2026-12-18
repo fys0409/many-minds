@@ -3,6 +3,7 @@ import { WindowManager } from './managers/WindowManager'
 import { SessionManager } from './managers/SessionManager'
 import { IPCHandler } from './managers/IPCHandler'
 import { WebViewManager } from './managers/WebViewManager'
+import { registerAgentTools } from './agentTools'
 
 /**
  * 配置Electron命令行开关
@@ -46,6 +47,7 @@ async function initializeApp(): Promise<void> {
     sessionManager = new SessionManager()
     webViewManager = new WebViewManager(windowManager, sessionManager)
     ipcHandler = new IPCHandler(windowManager, sessionManager, webViewManager)
+    registerAgentTools()
 
     // 创建主窗口
     await windowManager.createMainWindow()

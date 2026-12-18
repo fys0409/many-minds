@@ -39,6 +39,7 @@ interface ElectronAPI {
     visible: boolean
   }): Promise<void>
   executeWebViewScript(data: { providerId: string; script: string }): Promise<any>
+  agentTool(payload: { tool: string; args?: Record<string, any> }): Promise<any>
   reloadWebView(providerId: string): Promise<void>
   navigateWebView(data: { providerId: string; url: string }): Promise<void>
   openWebViewDevTools(providerId: string): Promise<void>
@@ -61,9 +62,10 @@ interface ElectronAPI {
   openExternal(url: string): Promise<void>
 
   // 系统浏览器登录与 Cookie 注入（Gemini / ChatGPT / Grok / Copilot 等）
-  providerOpenSystemLogin(providerId: string): Promise<{ success: boolean; error?: string }>
+  providerOpenSystemLogin(providerId: string, url?: string): Promise<{ success: boolean; error?: string }>
   providerImportCookies(data: {
     providerId: string
+    url?: string
     cookies: Array<{
       name: string
       value: string

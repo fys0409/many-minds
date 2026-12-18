@@ -32,6 +32,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   executeWebViewScript: (data: { providerId: string, script: string }) => (
     ipcRenderer.invoke(IPCChannel.EXECUTE_WEBVIEW_SCRIPT, data)
   ),
+  agentTool: (payload: { tool: string, args?: Record<string, any> }) => (
+    ipcRenderer.invoke('agent:tool', payload)
+  ),
   reloadWebView: (providerId: string) => ipcRenderer.invoke(IPCChannel.RELOAD_WEBVIEW, { providerId }),
   navigateWebView: (data: { providerId: string, url: string }) => (
     ipcRenderer.invoke(IPCChannel.NAVIGATE_WEBVIEW, data)
@@ -80,11 +83,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   clearProviderStorage: (providerId: string) => ipcRenderer.invoke(IPCChannel.CLEAR_PROVIDER_STORAGE, providerId),
 
-  providerOpenSystemLogin: (providerId: string) => ipcRenderer.invoke(
+  providerOpenSystemLogin: (providerId: string, url?: string) => ipcRenderer.invoke(
     IPCChannel.PROVIDER_OPEN_SYSTEM_LOGIN,
-    { providerId }
+    { providerId, url }
   ),
-  providerImportCookies: (data: { providerId: string, cookies: any[] }) => (
+  providerImportCookies: (data: { providerId: string, url?: string, cookies: any[] }) => (
     ipcRenderer.invoke(IPCChannel.PROVIDER_IMPORT_COOKIES, data)
   ),
 
@@ -189,9 +192,10 @@ declare global {
 
       clearProviderStorage: (providerId: string) => Promise<{ success: boolean; error?: string }>
 
-      providerOpenSystemLogin: (providerId: string) => Promise<{ success: boolean; error?: string }>
+      providerOpenSystemLogin: (providerId: string, url?: string) => Promise<{ success: boolean; error?: string }>
       providerImportCookies: (data: {
         providerId: string
+        url?: string
         cookies: Array<{
           name: string
           value: string

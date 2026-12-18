@@ -13,6 +13,11 @@ import { usePersistentRef } from '../composables/usePersistentRef'
 const STORAGE_KEY_CUSTOM_PROVIDERS = 'chatallai_custom_providers'
 
 /**
+ * localStorage key for removed built-in providers
+ */
+const STORAGE_KEY_REMOVED_PROVIDERS = 'chatallai_removed_builtin_providers'
+
+/**
  * 聊天状态管理
  */
 export const useChatStore = defineStore('chat', () => {
@@ -25,11 +30,16 @@ export const useChatStore = defineStore('chat', () => {
   // 自定义AI提供商列表
   const customProviders = ref<AIProvider[]>([])
 
-  // 合并后的AI提供商列表
+  // 已被用户删除（隐藏）的内置提供商 ID
+  const removedBuiltInIds = ref<string[]>([])
+
+  // 合并后的AI提供商列表（排除已删除的内置提供商）
   const providers = computed<AIProvider[]>(() => [
-    ...builtInProviders.value,
+    ...builtInProviders.value.filter((p) => !removedBuiltInIds.value.includes(p.id)),
     ...customProviders.value
   ])
+
+  const removedBuiltInCount = computed(() => removedBuiltInIds.value.length)
 
   // 当前输入的消息
   const currentMessage = ref<string>('')
@@ -91,9 +101,8 @@ export const useChatStore = defineStore('chat', () => {
    * 应用选中的提供商（启用选中的提供商）
    */
   const applySelectedProviders = (): void => {
-    // 遍历所有提供商（内置 + 自定义），更新 isEnabled 状态
-    const allProviders = [...builtInProviders.value, ...customProviders.value]
-    allProviders.forEach((provider) => {
+    // 只处理当前仍存在的提供商（已删除的内置模型不再启用）
+    providers.value.forEach((provider) => {
       const shouldEnable = selectedProviders.value.includes(provider.id)
       if (provider.isEnabled !== shouldEnable) {
         // eslint-disable-next-line no-param-reassign
@@ -224,10 +233,87 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   /**
+   * 加载已删除的内置提供商 ID 列表
+   */
+  const loadRemovedBuiltIns = (): void => {
+    try {
+      const stored = localStorage.getItem(STORAGE_KEY_REMOVED_PROVIDERS)
+      if (stored) {
+        const parsed = JSON.parse(stored)
+        if (Array.isArray(parsed)) {
+          removedBuiltInIds.value = parsed.filter((id): id is string => typeof id === 'string')
+        }
+      }
+    } catch (error) {
+      console.error('加载已删除的内置提供商失败:', error)
+    }
+  }
+
+  /**
+   * 保存已删除的内置提供商 ID 列表
+   */
+  const saveRemovedBuiltIns = (): void => {
+    try {
+      localStorage.setItem(STORAGE_KEY_REMOVED_PROVIDERS, JSON.stringify(removedBuiltInIds.value))
+    } catch (error) {
+      console.error('保存已删除的内置提供商失败:', error)
+    }
+  }
+
+  /**
+   * 删除任意模型：自定义模型从配置中移除，内置模型则隐藏
+   */
+  const removeProvider = (providerId: string): boolean => {
+    try {
+      const customIndex = customProviders.value.findIndex((p) => p.id === providerId)
+      if (customIndex !== -1) {
+        customProviders.value.splice(customIndex, 1)
+        saveCustomProviders()
+      } else if (builtInProviders.value.some((p) => p.id === providerId)) {
+        if (!removedBuiltInIds.value.includes(providerId)) {
+          removedBuiltInIds.value.push(providerId)
+        }
+        saveRemovedBuiltIns()
+      } else {
+        return false
+      }
+
+      // 同步取消选中并关闭启用状态
+      if (selectedProviders.value.includes(providerId)) {
+        selectedProviders.value = selectedProviders.value.filter((id) => id !== providerId)
+        saveSelectedProviders()
+      }
+      const target = builtInProviders.value.find((p) => p.id === providerId) ||
+        customProviders.value.find((p) => p.id === providerId)
+      if (target) {
+        target.isEnabled = false
+        target.loadingState = 'idle'
+      }
+      return true
+    } catch (error) {
+      console.error('删除模型失败:', error)
+      return false
+    }
+  }
+
+  /**
+   * 恢复所有被删除的内置模型
+   */
+  const restoreRemovedBuiltIns = (): number => {
+    const count = removedBuiltInIds.value.length
+    if (count > 0) {
+      removedBuiltInIds.value = []
+      saveRemovedBuiltIns()
+    }
+    return count
+  }
+
+  /**
    * 初始化对话历史
    */
   const initializeConversations = (): void => {
-    // 先加载自定义提供商
+    // 先加载已删除的内置提供商与自定义提供商
+    loadRemovedBuiltIns()
     loadCustomProviders()
 
     providers.value.forEach((provider) => {
@@ -249,6 +335,13 @@ export const useChatStore = defineStore('chat', () => {
     loadProxyConfigs()
     // 加载选中的提供商列表
     loadSelectedProviders()
+    // 过滤掉已被删除的提供商
+    const validIds = new Set(providers.value.map((p) => p.id))
+    const filteredSelected = selectedProviders.value.filter((id) => validIds.has(id))
+    if (filteredSelected.length !== selectedProviders.value.length) {
+      selectedProviders.value = filteredSelected
+      saveSelectedProviders()
+    }
     // 应用选中的提供商（启用选中的提供商）
     applySelectedProviders()
   }
@@ -416,6 +509,12 @@ export const useChatStore = defineStore('chat', () => {
     updateCustomProvider,
     removeCustomProvider,
     loadCustomProviders,
-    saveCustomProviders
+    saveCustomProviders,
+    removedBuiltInIds,
+    removedBuiltInCount,
+    loadRemovedBuiltIns,
+    saveRemovedBuiltIns,
+    removeProvider,
+    restoreRemovedBuiltIns
   }
 })

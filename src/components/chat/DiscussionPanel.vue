@@ -37,7 +37,7 @@
             </div>
             <div class="rt-bubble" :class="{ error: row.error }">
               <div class="rt-text">{{ row.text }}</div>
-              <details v-if="row.thinking" class="rt-think">
+              <details v-if="row.thinking && aiSettings.showThinking" class="rt-think">
                 <summary>思考过程</summary>
                 <div class="rt-think-body">{{ row.thinking }}</div>
               </details>
@@ -57,7 +57,7 @@
         <div class="rt-main">
           <div class="rt-meta">
             <span class="rt-name">{{ seat.name }}</span>
-            <span class="rt-time">{{ liveText(seat.phase) }}</span>
+            <span class="rt-time">{{ liveText(seat) }}</span>
           </div>
           <div class="rt-bubble live">
             <div v-if="seat.thinking" class="rt-think-body">{{ seat.thinking }}</div>
@@ -71,17 +71,22 @@
 
 <script setup lang="ts">
 import {
-  computed, nextTick, onMounted, ref, watch
+  computed, nextTick, onMounted, onUnmounted, ref, watch
 } from 'vue'
 import { roundtableService } from '../../services/RoundtableService'
 import { pixelColor } from '../../utils/pixelAvatar'
+import { aiSettings } from '../../stores/aiSettings'
 
 const state = roundtableService.state
 const listRef = ref<HTMLElement | null>(null)
+const now = ref(Date.now())
 let stickToBottom = true
+let clockTimer: ReturnType<typeof setInterval> | null = null
 
-const rows = computed(() => state.entries.map((entry, index) => {
-  const prev = state.entries[index - 1]
+const visibleEntries = computed(() => state.entries.filter((entry) => (entry.visibleAt ?? 0) <= now.value))
+
+const rows = computed(() => visibleEntries.value.map((entry, index) => {
+  const prev = visibleEntries.value[index - 1]
   const grouped = !!prev
     && prev.providerId === entry.providerId
     && prev.kind === entry.kind
@@ -101,7 +106,7 @@ const phaseText = computed(() => {
   switch (state.phase) {
     case 'answering': return '成员作答中'
     case 'debating': return '互相辩论中'
-    case 'finalizing': return 'ChatGPT 整合中'
+    case 'finalizing': return state.finalizerName ? `${state.finalizerName} 整合中` : '整合中'
     case 'done': return '讨论结束'
     default: return '等待提问'
   }
@@ -126,10 +131,12 @@ function timeText(ts: number): string {
   return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
 }
 
-function liveText(phase: string): string {
-  if (phase === 'finalizing') return '正在整合…'
-  if (phase === 'debating') return '正在回应…'
-  return '正在思考…'
+function liveText(seat: { phase: string; startedAt?: number }): string {
+  const sec = seat.startedAt ? Math.max(0, Math.round((now.value - seat.startedAt) / 1000)) : 0
+  const base = seat.phase === 'finalizing'
+    ? '正在整合'
+    : (seat.phase === 'debating' ? '正在回应' : '正在思考')
+  return base + (sec > 0 ? ' ' + sec + 's' : '…')
 }
 
 function handleScroll(): void {
@@ -139,6 +146,7 @@ function handleScroll(): void {
 }
 
 function scrollToBottom(): void {
+  if (!aiSettings.autoScroll) return
   if (!stickToBottom) return
   nextTick(() => {
     const el = listRef.value
@@ -146,10 +154,16 @@ function scrollToBottom(): void {
   })
 }
 
-watch(() => state.entries.length, scrollToBottom)
+watch(() => rows.value.length, scrollToBottom)
 watch(() => liveSeats.value.length, scrollToBottom)
 watch(() => state.phase, scrollToBottom)
-onMounted(scrollToBottom)
+onMounted(() => {
+  scrollToBottom()
+  clockTimer = setInterval(() => { now.value = Date.now() }, 500)
+})
+onUnmounted(() => {
+  if (clockTimer) clearInterval(clockTimer)
+})
 
 defineExpose({ state })
 </script>

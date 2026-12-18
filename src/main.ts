@@ -5,6 +5,7 @@ import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 import 'element-plus/dist/index.css'
 import App from './App.vue'
 import router from './router'
+import { startI18n } from './i18n'
 
 const app = createApp(App)
 const pinia = createPinia()
@@ -23,3 +24,4 @@ app.use(ElementPlus, {
 })
 
 app.mount('#app')
+startI18n()

@@ -464,6 +464,7 @@ export interface ProviderCookieInput {
  */
 export interface ProviderImportCookiesRequest {
   providerId: string
+  url?: string
   cookies: ProviderCookieInput[]
 }
 

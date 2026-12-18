@@ -221,9 +221,16 @@ export class IPCHandler extends EventEmitter {
     ipcMain.handle(IPCChannel.GET_PRELOAD_PATH, (event, preloadName: string) => path.resolve(__dirname, preloadName))
 
     // 新增：系统浏览器登录与 Cookie 注入（Gemini / ChatGPT / Grok / Copilot 等）
-    ipcMain.handle(IPCChannel.PROVIDER_OPEN_SYSTEM_LOGIN, async(event, data: { providerId: string }) => {
+    ipcMain.handle(IPCChannel.PROVIDER_OPEN_SYSTEM_LOGIN, async(event, data: { providerId: string; url?: string }) => {
       try {
-        const loginUrl = providerCookieLoginUrls[data.providerId] || `https://${data.providerId}.com`
+        // 优先用内置登录入口；自定义模型使用它自己保存的真实网址，避免把 id 拼成域名
+        let loginUrl = providerCookieLoginUrls[data.providerId]
+        if (!loginUrl && data.url && /^https?:\/\//i.test(data.url)) {
+          loginUrl = data.url
+        }
+        if (!loginUrl) {
+          loginUrl = `https://${data.providerId}.com`
+        }
         this.log(`Opening system browser login for ${data.providerId}`, { loginUrl })
         await shell.openExternal(loginUrl)
         return { success: true }
@@ -237,7 +244,7 @@ export class IPCHandler extends EventEmitter {
     ipcMain.handle(IPCChannel.PROVIDER_IMPORT_COOKIES, async(event, data: ProviderImportCookiesRequest) => {
       try {
         this.log(`Importing cookies for ${data.providerId}`, { count: data.cookies.length })
-        const result = await this.sessionManager.importCookies(data.providerId, data.cookies)
+        const result = await this.sessionManager.importCookies(data.providerId, data.cookies, data.url)
         return result
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : 'Unknown error'

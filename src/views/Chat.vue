@@ -74,6 +74,7 @@ import AICard from '../components/chat/AICard.vue'
 import SummarySidebar from '../components/summary/SummarySidebar.vue'
 import DiscussionPanel from '../components/chat/DiscussionPanel.vue'
 import { roundtableService } from '../services/RoundtableService'
+import { agentService } from '../services/AgentService'
 
 const chatStore = useChatStore()
 const layoutStore = useLayoutStore()
@@ -182,15 +183,7 @@ const displayProviders = computed(() => {
   const columns = layoutStore.gridSettings.columns || 3
   const rows = Math.max(1, Math.ceil(list.length / columns))
   const keepCount = Math.max(columns, (rows - 1) * columns)
-  const kept = list.slice(0, keepCount)
-
-  // 最终整合固定由 ChatGPT 输出，必须保证它的卡片在列
-  const chair = list.find((item) => item.id === 'chatgpt')
-  if (chair && !kept.some((item) => item.id === 'chatgpt') && kept.length >= keepCount && kept.length > 0) {
-    kept.pop()
-    kept.push(chair)
-  }
-  return kept
+  return list.slice(0, keepCount)
 })
 
 /**
@@ -222,6 +215,18 @@ const handleResize = () => {
 
 // 键盘事件处理
 const handleKeyDown = (event: KeyboardEvent) => {
+  // Esc：退出登录视图或停止当前讨论/任务
+  if (event.key === 'Escape') {
+    if (engineView.value) {
+      event.preventDefault()
+      engineView.value = false
+      return
+    }
+    roundtableService.stop()
+    agentService.stop()
+    return
+  }
+
   // 检查是否按下了Ctrl或Cmd键
   const isModifierKey = event.ctrlKey || event.metaKey
 

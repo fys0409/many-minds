@@ -539,7 +539,7 @@ const handleCookieLoginDialogClosed = (): void => {
  */
 const openProviderSystemLogin = async(): Promise<void> => {
   try {
-    await window.electronAPI.providerOpenSystemLogin(props.provider.id)
+    await window.electronAPI.providerOpenSystemLogin(props.provider.id, props.provider.url)
     ElMessage.success(`已在系统浏览器中打开 ${props.provider.name} 登录页`)
   } catch (error) {
     ElMessage.error('打开系统浏览器失败')
@@ -568,6 +568,7 @@ const handleImportProviderCookies = async(): Promise<void> => {
 
     const result = await window.electronAPI.providerImportCookies({
       providerId: props.provider.id,
+      url: props.provider.url,
       cookies
     })
 

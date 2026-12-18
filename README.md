@@ -140,6 +140,28 @@ npm run build:win    # 构建 Windows 安装包
 
 ---
 
+## Agent 模式（实验，branch: agent-mvp）
+
+在输入框发送以 `/agent` 开头的消息，应用会切换到 Agent 执行模式：
+
+```
+/agent 帮我比较 2026 年主流 AI 编程工具，给出三条选型建议
+```
+
+流程：
+- ChatGPT 作为执行者，按「规划 → 调工具 → 看结果」循环；
+- 工具：
+  - `web_search`：用 Bing 搜索，返回标题/链接/摘要；
+  - `web_fetch`：抓取网页正文（去标签，最多 2 万字）；
+  - `list_dir` / `read_file` / `write_file`：只允许操作 `userData/agent-workspace` 内的相对路径；
+  - `ask_model`：向指定模型提问；
+  - `finish`：结束并给出答案；
+- 最多 8 步，每步 90 秒超时；
+- 过程和最终答案显示在讨论区；
+- 不使用 shell，不执行任意命令，不访问 workspace 之外的路径。
+
+限制：这是最小闭环，没有长期记忆、没有自动重试策略。该功能在 `agent-mvp` 分支，未合入 `main`。
+
 ## 八、常见问题
 
 **Q：为什么有的模型一直「未响应」？**

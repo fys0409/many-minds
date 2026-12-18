@@ -7,6 +7,7 @@ import { reactive } from 'vue'
 import type { AIProvider } from '../types'
 import { getSendMessageScript } from '../utils/MessageScripts'
 import { getRoundtableSnapshotScript } from '../utils/GetLLMThinking'
+import { aiSettings } from '../stores/aiSettings'
 
 export interface RoundtableEntry {
   id: string
@@ -16,6 +17,7 @@ export interface RoundtableEntry {
   text: string
   thinking: string
   ts: number
+  visibleAt?: number
   error?: boolean
 }
 
@@ -29,12 +31,14 @@ export interface RoundtableSeat {
   lastText: string
   baseline: string
   muted?: boolean
+  startedAt?: number
 }
 
 const state = reactive({
   running: false,
   topic: '',
   phase: 'idle' as 'idle' | 'answering' | 'debating' | 'finalizing' | 'done',
+  finalizerName: '',
   entries: [] as RoundtableEntry[],
   seats: {} as Record<string, RoundtableSeat>
 })
@@ -53,6 +57,8 @@ class RoundtableService {
   private token = 0
 
   private seq = 0
+
+  private lastVisibleAt = 0
 
   configure(providerIds: string[]): void {
     this.activeIds = new Set(providerIds)
@@ -83,9 +89,11 @@ class RoundtableService {
       state.entries.splice(0, state.entries.length)
       state.seats = {}
       state.running = true
+      this.lastVisibleAt = 0
     }
 
     state.topic = question
+    state.finalizerName = ''
     state.phase = 'answering'
     this.push({ providerId: 'user', name: '你', kind: 'user', text: question, thinking: '' })
 
@@ -95,6 +103,7 @@ class RoundtableService {
         existing.phase = 'answering'
         existing.thinking = ''
         existing.liveText = ''
+        existing.startedAt = Date.now()
         existing.baseline = this.baselines[p.id] !== undefined ? this.baselines[p.id] : existing.lastText
       } else {
         state.seats[p.id] = {
@@ -105,7 +114,8 @@ class RoundtableService {
           thinking: '',
           answer: '',
           lastText: '',
-          baseline: this.baselines[p.id] || ''
+          baseline: this.baselines[p.id] || '',
+          startedAt: Date.now()
         }
       }
     })
@@ -116,6 +126,14 @@ class RoundtableService {
   stop(): void {
     this.token += 1
     state.running = false
+    if (state.phase !== 'idle') {
+      state.phase = 'done'
+    }
+  }
+
+  /** 供 Agent 模式向讨论面板写入消息 */
+  pushExternal(payload: Omit<RoundtableEntry, 'id' | 'ts'>): void {
+    this.push(payload)
   }
 
   private push(payload: Omit<RoundtableEntry, 'id' | 'ts'>): void {
@@ -124,9 +142,15 @@ class RoundtableService {
       return
     }
     this.seq += 1
+    const now = Date.now()
+    const visibleAt = payload.kind === 'user'
+      ? now
+      : Math.max(now, this.lastVisibleAt + aiSettings.pacingMs)
+    if (payload.kind !== 'user') this.lastVisibleAt = visibleAt
     state.entries.push({
-      id: 'rt-' + Date.now() + '-' + this.seq,
-      ts: Date.now(),
+      id: 'rt-' + now + '-' + this.seq,
+      ts: now,
+      visibleAt,
       ...payload
     })
   }
@@ -135,7 +159,7 @@ class RoundtableService {
     await this.gatherAnswers(token, providers)
     if (this.token !== token) return
 
-    for (let round = 1; round <= 3; round += 1) {
+    for (let round = 1; round <= aiSettings.maxDebateRounds; round += 1) {
       if (this.token !== token) return
       // eslint-disable-next-line no-await-in-loop
       const fresh = await this.debateRound(token, providers, question, round)
@@ -161,15 +185,15 @@ class RoundtableService {
       pending.set(p.id, { last: seat.baseline, stable: 0, started: Date.now() })
     })
 
-    const deadline = Date.now() + 150000
+    const deadline = Date.now() + aiSettings.firstRoundTimeoutSec * 1000
     while (this.token === token && pending.size > 0 && Date.now() < deadline) {
       // eslint-disable-next-line no-await-in-loop
-      await sleep(1500)
+      await sleep(1000)
       if (this.token !== token) return
 
       const ids = Array.from(pending.keys())
       // eslint-disable-next-line no-await-in-loop
-      const snaps = await Promise.all(ids.map((id) => this.snapshot(id)))
+      const snaps = await Promise.all(ids.map((id) => this.snapshotWithTimeout(id, 2500)))
 
       ids.forEach((id, index) => {
         const seat = state.seats[id]
@@ -200,6 +224,22 @@ class RoundtableService {
             text,
             thinking: seat.thinking
           })
+          pending.delete(id)
+          return
+        }
+
+        // 单个模型超过「单模型思考上限」：有内容就收尾，没内容就跳过
+        if (Date.now() - track.started > aiSettings.modelTimeoutSec * 1000) {
+          if (seat.liveText) {
+            seat.answer = seat.liveText
+            seat.lastText = seat.liveText
+            seat.phase = 'done'
+            this.push({
+              providerId: id, name: seat.name, kind: 'answer', text: seat.liveText, thinking: seat.thinking
+            })
+          } else {
+            seat.phase = 'error'
+          }
           pending.delete(id)
         }
       })
@@ -266,16 +306,37 @@ class RoundtableService {
 
     if (!order.length) return false
 
+    // 所有模型同时思考，谁先说完谁先上屏（上屏节奏由 push 的 pacingMs 控制）
+    const context = this.buildContext(10)
+    const last = [...state.entries].reverse().find((e) => e.kind === 'answer' || e.kind === 'debate')
+
+    interface DebateTrack {
+      previous: string
+      baseline: string
+      last: string
+      stable: number
+      started: number
+    }
+    const pending = new Map<string, DebateTrack>()
     let produced = false
 
-    for (let i = 0; i < order.length; i += 1) {
-      if (this.token !== token) return produced
-      const p = order[i]
-      const seat = state.seats[p.id]
-      if (!seat || seat.muted) continue
+    const commit = (id: string, seat: RoundtableSeat, track: DebateTrack, answer: string): void => {
+      seat.answer = answer
+      seat.lastText = answer
+      seat.phase = 'done'
+      pending.delete(id)
+      if (this.isSimilar(answer, track.previous)) {
+        seat.muted = true
+        return
+      }
+      produced = true
+      this.push({ providerId: id, name: seat.name, kind: 'debate', text: answer, thinking: seat.thinking })
+      if (stillNoPoint.test(answer)) seat.muted = true
+    }
 
-      const context = this.buildContext(10)
-      const last = [...state.entries].reverse().find((e) => e.kind === 'answer' || e.kind === 'debate')
+    order.forEach((p) => {
+      const seat = state.seats[p.id]
+      if (!seat || seat.muted) return
       const prompt = [
         '你是【' + seat.name + '】，正在参加一场圆桌讨论（第 ' + round + ' 轮），像群聊一样轮流发言。',
         '原问题：' + question,
@@ -285,81 +346,131 @@ class RoundtableService {
         last && last.providerId !== p.id ? '先一句话回应【' + last.name + '】的观点（同意或反对，给理由）。' : '',
         '然后只补充你自己的新内容：一个新的论点、一个新的事实/例子，或指出别人忽略的关键点。',
         '不要笼统说“同意”，不要重复你此前说过的话；引用事实时注明依据，不确定就说“不确定”。',
-        '如果没有新内容，直接回复“没有补充”。控制在 200 字以内。'
+        '如果没有新内容，直接回复“没有补充”。控制在 200 字以内。',
+        aiSettings.aiRules ? '统一规则（必须遵守）：' + aiSettings.aiRules : ''
       ].filter(Boolean).join('\n')
 
       seat.phase = 'debating'
       seat.liveText = ''
+      seat.startedAt = Date.now()
+      pending.set(p.id, {
+        previous: seat.answer || '',
+        baseline: seat.lastText || '',
+        last: '',
+        stable: 0,
+        started: Date.now()
+      })
+
       try {
         const script = getSendMessageScript(p.id, prompt)
         if (!script || !window.electronAPI) {
           seat.phase = 'done'
-          continue
+          pending.delete(p.id)
+          return
         }
-        await window.electronAPI.executeWebViewScript({ providerId: p.id, script })
+        // 不 await 发送脚本，避免某个站点发送卡住拖慢整轮
+        window.electronAPI.executeWebViewScript({ providerId: p.id, script }).catch((error) => {
+          console.warn('圆桌：发送辩论请求失败', p.name, error)
+          const track = pending.get(p.id)
+          if (track) {
+            seat.phase = 'done'
+            pending.delete(p.id)
+          }
+        })
       } catch (error) {
         console.warn('圆桌：发送辩论请求失败', p.name, error)
         seat.phase = 'done'
-        continue
+        pending.delete(p.id)
       }
+    })
 
-      const baseline = seat.lastText
-      let candidate = ''
-      let stable = 0
-      let answer = ''
-      const deadline = Date.now() + 70000
+    const deadline = Date.now() + aiSettings.debateTimeoutSec * 1000
 
-      while (this.token === token && Date.now() < deadline) {
-        // eslint-disable-next-line no-await-in-loop
-        await sleep(1800)
-        if (this.token !== token) return produced
-        // eslint-disable-next-line no-await-in-loop
-        const snap = await this.snapshot(p.id)
-        if (!snap) continue
-        if (snap.thinking) seat.thinking = snap.thinking
-        const text = snap.answer || ''
-        if (!text || text === baseline) continue
-        if (text === candidate) {
-          stable += 1
-        } else {
-          candidate = text
-          stable = 0
-          seat.liveText = text
+    while (this.token === token && pending.size > 0 && Date.now() < deadline) {
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(1200)
+      if (this.token !== token) return produced
+
+      const ids = Array.from(pending.keys())
+      // eslint-disable-next-line no-await-in-loop
+      const snaps = await Promise.all(ids.map((id) => this.snapshotWithTimeout(id, 2500)))
+
+      ids.forEach((id, index) => {
+        const seat = state.seats[id]
+        const track = pending.get(id)
+        if (!seat || !track) return
+        const snap = snaps[index]
+        if (snap) {
+          if (snap.thinking) seat.thinking = snap.thinking
+          const text = snap.answer || ''
+          if (text && text !== track.baseline) {
+            if (text === track.last) {
+              track.stable += 1
+            } else {
+              track.last = text
+              track.stable = 0
+              seat.liveText = text
+            }
+            if (track.stable >= 2) {
+              commit(id, seat, track, text)
+              return
+            }
+          }
         }
-        if (stable >= 2) {
-          answer = text
-          break
+
+        // 单个模型思考太久：有内容就收尾，没内容直接跳过
+        if (pending.has(id) && Date.now() - track.started > aiSettings.modelTimeoutSec * 1000) {
+          const live = seat.liveText && seat.liveText !== track.baseline ? seat.liveText : ''
+          if (live) {
+            commit(id, seat, track, live)
+          } else {
+            seat.phase = 'done'
+            pending.delete(id)
+          }
         }
-      }
+      })
+    }
 
-      if (!answer && seat.liveText && seat.liveText !== baseline) {
-        answer = seat.liveText
-      }
-
-      if (answer) {
-        seat.answer = answer
-        seat.lastText = answer
-        seat.phase = 'done'
-        produced = true
-        this.push({ providerId: p.id, name: seat.name, kind: 'debate', text: answer, thinking: seat.thinking })
-        if (stillNoPoint.test(answer)) seat.muted = true
+    // 整轮超时：有内容的收尾，没内容的跳过
+    pending.forEach((track, id) => {
+      const seat = state.seats[id]
+      if (!seat) return
+      const live = seat.liveText && seat.liveText !== track.baseline ? seat.liveText : ''
+      if (live) {
+        commit(id, seat, track, live)
       } else {
         seat.phase = 'done'
       }
-    }
+    })
 
     return produced
   }
 
+  private isSimilar(next: string, previous: string): boolean {
+    const a = String(next || '').replace(/\s+/g, '')
+    const b = String(previous || '').replace(/\s+/g, '')
+    if (!a || !b || a.length < 30 || b.length < 30) return false
+    if (a === b) return true
+    const set = new Set(b)
+    let hit = 0
+    for (const ch of a) if (set.has(ch)) hit += 1
+    return hit / a.length > 0.92 && Math.abs(a.length - b.length) < 30
+  }
+
   private async finalize(token: number, providers: AIProvider[], question: string): Promise<void> {
-    const chair = providers.find((p) => p.id === 'chatgpt')
+    // 随机挑选一位成功参与的已登录模型来整合，不再固定使用 ChatGPT
+    const candidates = providers.filter((p) => state.seats[p.id] && state.seats[p.id].phase !== 'error')
+    const chair = candidates.length
+      ? candidates[Math.floor(Math.random() * candidates.length)]
+      : undefined
     const seat = chair ? state.seats[chair.id] : undefined
     if (!chair || !seat) {
       this.push({
-        providerId: 'system', name: '圆桌', kind: 'system', text: 'ChatGPT 未参与，跳过最终整合', thinking: ''
+        providerId: 'system', name: '圆桌', kind: 'system', text: '没有可用的模型，跳过最终整合', thinking: ''
       })
       return
     }
+    state.finalizerName = chair.name
     state.phase = 'finalizing'
 
     const material = state.entries
@@ -381,11 +492,13 @@ class RoundtableService {
       '3) 共识与分歧：各列 1-2 条；',
       '4) 可执行建议：2-3 条，按优先级排序；',
       '5) 不确定项：哪些结论依赖未经核实的信息。',
-      '不要复述讨论过程，不要写“某某说”，控制在 500 字以内。'
+      '不要复述讨论过程，不要写“某某说”，控制在 500 字以内。',
+      aiSettings.aiRules ? '统一规则（必须遵守）：' + aiSettings.aiRules : ''
     ].join('\n')
 
     seat.phase = 'finalizing'
     seat.liveText = ''
+    seat.startedAt = Date.now()
     try {
       const script = getSendMessageScript(chair.id, prompt)
       if (!script || !window.electronAPI) return
@@ -398,14 +511,15 @@ class RoundtableService {
     const baseline = seat.lastText
     let candidate = ''
     let stable = 0
-    const deadline = Date.now() + 180000
+    // 最终整合最多等待 30 秒，避免界面长时间停在「正在整合」
+    const deadline = Date.now() + Math.min(aiSettings.debateTimeoutSec, 30) * 1000
 
     while (this.token === token && Date.now() < deadline) {
       // eslint-disable-next-line no-await-in-loop
-      await sleep(1800)
+      await sleep(1200)
       if (this.token !== token) return
       // eslint-disable-next-line no-await-in-loop
-      const snap = await this.snapshot(chair.id)
+      const snap = await this.snapshotWithTimeout(chair.id, 2500)
       if (!snap) continue
       if (snap.thinking) seat.thinking = snap.thinking
       const text = snap.answer || ''
@@ -421,7 +535,7 @@ class RoundtableService {
         seat.answer = text
         seat.lastText = text
         seat.phase = 'done'
-        this.push({ providerId: chair.id, name: 'ChatGPT', kind: 'final', text, thinking: seat.thinking })
+        this.push({ providerId: chair.id, name: chair.name + ' · 最终整合', kind: 'final', text, thinking: seat.thinking })
         state.phase = 'done'
         return
       }
@@ -431,7 +545,18 @@ class RoundtableService {
       seat.answer = seat.liveText
       seat.lastText = seat.liveText
       seat.phase = 'done'
-      this.push({ providerId: chair.id, name: 'ChatGPT', kind: 'final', text: seat.liveText, thinking: seat.thinking })
+      this.push({ providerId: chair.id, name: chair.name + ' · 最终整合', kind: 'final', text: seat.liveText, thinking: seat.thinking })
+    }
+  }
+
+  private async snapshotWithTimeout(providerId: string, ms: number): Promise<{ answer: string; thinking: string } | null> {
+    try {
+      return await Promise.race([
+        this.snapshot(providerId),
+        sleep(ms).then(() => null)
+      ])
+    } catch {
+      return null
     }
   }
 
